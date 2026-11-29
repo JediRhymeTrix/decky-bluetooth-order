@@ -11,7 +11,10 @@ import { afterPatch as sharedAfterPatch } from "@decky/ui/dist/utils/patcher.js"
 
 // Real React reconciliation renders fixtures only; no Steam globals or factories.
 let exports: unknown[] = [];
+let scope: unknown[] = [];
 let discoveries = 0;
+let scopeDiscoveries = 0;
+let exportNamespace: object | undefined;
 let routePatch: ((route: any) => any) | undefined;
 let mountedRoot: unknown;
 const patches = new Set<any>();
@@ -21,7 +24,11 @@ const mockUi = {
   findModuleByExport(predicate: (value: unknown) => boolean) {
     discoveries++;
     const value = exports.find(predicate);
-    return value ? { cached: value } : undefined;
+    return value ? exportNamespace ?? { cached: value } : undefined;
+  },
+  findVar(predicate: (value: unknown) => boolean) {
+    scopeDiscoveries++;
+    return scope.find(predicate);
   },
   findInReactTree(tree: any, predicate: (value: any) => boolean): any {
     if (!tree || typeof tree !== "object") return;
@@ -32,10 +39,21 @@ const mockUi = {
     }
   },
   afterPatch(object: any, property: string, callback: (args: any[], result: any) => any) {
+    if (nativeTest.realPatcher) {
+      const patch = sharedAfterPatch(object, property, callback);
+      const unpatch = patch.unpatch;
+      patch.unpatch = () => { unpatch(); patches.delete(patch); };
+      patches.add(patch);
+      return patch;
+    }
     const original = object[property];
     object[property] = (...args: any[]) => callback(args, original(...args));
     object[property].toString = () => original.toString();
-    const patch = { unpatch() { object[property] = original; patches.delete(patch); } };
+    let unpatched = false;
+    const patch = { unpatch() {
+      assert.equal(unpatched, false, "each owned patch must be unpatched exactly once");
+      unpatched = true; object[property] = original; patches.delete(patch);
+    } };
     patches.add(patch);
     return patch;
   },
@@ -44,14 +62,27 @@ const mockApi = { routerHook: {
   addPatch(_path: string, patch: (route: any) => any) { routePatch = patch; return patch; },
   removePatch(_path: string, patch: (route: any) => any) { assert.equal(patch, routePatch); routePatch = undefined; },
 } };
-(globalThis as any).__nativeTest = { ui: mockUi, api: mockApi };
+const nativeTest = {
+  ui: mockUi, api: mockApi,
+  handles: undefined as Set<() => void> | undefined,
+  realPatcher: false, replayEffects: false,
+  useEffect(effect: React.EffectCallback, deps: React.DependencyList) {
+    React.useEffect(() => {
+      const cleanup = effect();
+      if (!nativeTest.replayEffects) return cleanup;
+      if (typeof cleanup === "function") cleanup();
+      return effect();
+    }, deps);
+  },
+};
+(globalThis as any).__nativeTest = nativeTest;
 const dataModule = (name: string, names: string[]) => "data:text/javascript," + encodeURIComponent(
   `const value=globalThis.__nativeTest.${name};` + names.map(key => `export const ${key}=value.${key};`).join(""));
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (context.parentURL?.endsWith("/src/runtime.ts") && specifier === "./model.js") return nextResolve("./model.ts", context);
     if (context.parentURL?.endsWith("/src/native.tsx")) {
-      if (specifier === "@decky/ui") return { url: dataModule("ui", ["afterPatch", "findInReactTree", "findModuleByExport", "getReactRoot", "QuickAccessTab"]), shortCircuit: true };
+      if (specifier === "@decky/ui") return { url: dataModule("ui", ["afterPatch", "findInReactTree", "findModuleByExport", "findModuleExport", "findVar", "getReactRoot", "QuickAccessTab"]), shortCircuit: true };
       if (specifier === "@decky/api") return { url: dataModule("api", ["routerHook"]), shortCircuit: true };
       if (specifier === "./tree.js") return nextResolve("./tree.ts", context);
     }
@@ -60,7 +91,11 @@ const loader = registerHooks({
   load(url, context, nextLoad) {
     if (url.endsWith("/src/native.tsx")) return {
       format: "module", shortCircuit: true,
-      source: transpileModule(readFileSync(new URL(url), "utf8"), { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } }).outputText,
+      // Observe installation ownership and replay effects only in this fixture module.
+      source: transpileModule(readFileSync(new URL(url), "utf8")
+        .replace("const handles = new Set<() => void>();", "const handles = globalThis.__nativeTest.handles = new Set<() => void>();")
+        .replaceAll("useEffect(", "globalThis.__nativeTest.useEffect("),
+      { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } }).outputText,
     };
     return nextLoad(url, context);
   },
@@ -105,6 +140,10 @@ const PagesView = (props: any) => props.pages[0].content;
 const RoutedPages = (props: any) => h(PagesView, { pages: props.pages.map((page: any) => ({ ...page, identifier: page.identifier ?? page.route })) });
 function NativeSettings() {
   void "#Settings_Title"; void "Settings";
+  return h(RoutedPages, { pages: [{ route: "/settings/bluetooth", content: h(SettingsBluetooth) }] });
+}
+function ViteNativeSettings() {
+  void `#Settings_Title`; void `Settings`;
   return h(RoutedPages, { pages: [{ route: "/settings/bluetooth", content: h(SettingsBluetooth) }] });
 }
 const SettingsHolder = () => h(NativeSettings);
@@ -185,6 +224,77 @@ test("numeric Settings tab replaces both shared native consumers without changin
   assert.equal(discoveries, 6); assert.ok(runtime.client); finish(root!, stop);
 });
 
+test("Vite discovers private renderers and keeps using the shared exported query client", () => {
+  const client = { getQueryData() {}, getQueryCache() {}, invalidateQueries() {} };
+  const nativeBrowser = qamMemo.type;
+  const nativeEmbedded = embeddedMemo.type;
+  const lookalike = { type: nativeBrowser };
+  exports = [lookalike, client];
+  exportNamespace = { get unavailable() { throw Error("broken getter"); }, client };
+  scope = [qamMemo, embeddedMemo, BluetoothGroup, ViteNativeSettings, SettingsRow];
+  discoveries = 0; scopeDiscoveries = 0;
+  nativeRows = [2, 1];
+  const runtime = new MockRuntime();
+  const stop = installNative(runtime as any);
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    assert.equal(discoveries, 6); assert.equal(scopeDiscoveries, 5);
+    assert.equal(runtime.client, client);
+    assert.equal(lookalike.type, nativeBrowser);
+    assert.notEqual(qamMemo.type, nativeBrowser);
+    assert.notEqual(embeddedMemo.type, nativeEmbedded);
+    const route = routePatch!({ children: h(() => h(ViteNativeSettings)) });
+    act(() => {
+      runtime.update({ qam: true, settings: true, mode: "az" });
+      root = TestRenderer.create(h(React.Fragment, {}, h(qamMemo, { active: true }), route.children));
+    });
+    assert.deepEqual(rows(root!), [1, 2, 1, 2, 9, 8]);
+    assert.deepEqual(runtime.statuses, { qam: "active", settings: "active" });
+  } finally {
+    if (root) finish(root, stop); else stop();
+    scope = []; exportNamespace = undefined;
+  }
+  assert.equal(qamMemo.type, nativeBrowser);
+  assert.equal(embeddedMemo.type, nativeEmbedded);
+});
+
+test("a frozen QAM memo cannot disable a supported sibling", () => {
+  const frozen = Object.freeze({ ...qamMemo });
+  const original = embeddedMemo.type;
+  exports = [frozen, embeddedMemo, BluetoothGroup]; nativeRows = [2, 1];
+  const runtime = new MockRuntime();
+  const stop = installNative(runtime as any);
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    runtime.update({ qam: true, mode: "az" });
+    assert.match(runtime.statuses.qam, /pending/);
+    act(() => { root = TestRenderer.create(h(embeddedMemo, { active: true })); });
+    assert.deepEqual(rows(root!), [1, 2]);
+    assert.equal(runtime.statuses.qam, "active");
+    assert.equal(frozen.type, qamMemo.type);
+  } finally { if (root) finish(root, stop); else stop(); }
+  assert.equal(embeddedMemo.type, original);
+});
+
+test("a private patch setup failure falls back to the native route renderer", t => {
+  t.mock.method(console, "debug", () => {});
+  nativeTest.realPatcher = true;
+  const { runtime, stop } = setup();
+  const NativeHolder = () => h(NativeSettings);
+  Object.defineProperty(NativeHolder, "unavailable", { enumerable: true, get() { throw Error("broken getter"); } });
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    const route = routePatch!({ children: h(NativeHolder) });
+    runtime.update({ settings: true, mode: "az" });
+    act(() => { root = TestRenderer.create(route.children); });
+    assert.deepEqual(rows(root!), [2, 1, 9, 8]);
+    assert.ok(runtime.faults.has("settings"));
+  } finally {
+    if (root) finish(root, stop); else stop();
+    nativeTest.realPatcher = false;
+  }
+});
+
 test("real React retains row mount state through off/native/cache loss/fault/teardown and ancestor rerenders", () => {
   const { runtime, stop } = setup(); let root: TestRenderer.ReactTestRenderer;
   const route = routePatch!({ children: h(SettingsHolder) });
@@ -200,6 +310,126 @@ test("real React retains row mount state through off/native/cache loss/fault/tea
   act(() => { stop(); root!.update(React.cloneElement(route.children, { ancestorUpdate: true })); });
   assert.deepEqual(instances(root!), mounted); assert.equal(unmounts, 0); assert.deepEqual(rows(root!), [2, 1, 9, 8]);
   act(() => root!.unmount()); assert.equal(runtime.listeners.size, 0); assert.equal(patches.size, 0);
+});
+
+test("stable and fresh Settings route functions retain only mounted private holders across 100 cycles", () => {
+  for (const fresh of [false, true]) {
+    const { runtime, stop } = setup();
+    const entryPatches = patches.size;
+    let root: TestRenderer.ReactTestRenderer | undefined;
+    let cachedType: unknown;
+    try {
+      for (let cycle = 0; cycle < 100; cycle++) {
+        const Holder = fresh ? () => h(NativeSettings) : SettingsHolder;
+        const route = routePatch!({ children: h(Holder) });
+        assert.equal(patches.size, entryPatches, "an unmounted route must not own a patch");
+        if (!fresh && cycle) assert.equal(route.children.type, cachedType);
+        cachedType = route.children.type;
+        act(() => { runtime.update({ settings: cycle % 2 === 0, mode: "az" }); root = TestRenderer.create(route.children); });
+        assert.equal(patches.size, entryPatches + 4);
+        const mounted = instances(root!);
+        act(() => runtime.update({ settings: true })); assert.deepEqual(rows(root!), [1, 2, 9, 8]);
+        act(() => runtime.update({ settings: false })); assert.deepEqual(rows(root!), [2, 1, 9, 8]);
+        assert.deepEqual(instances(root!), mounted);
+        act(() => { root!.unmount(); root = undefined; });
+        assert.equal(patches.size, entryPatches, `private holders must be released after cycle ${cycle}`);
+        assert.equal(runtime.listeners.size, 1, "only the installation subscription remains");
+      }
+    } finally { act(() => { stop(); root?.unmount(); }); }
+    assert.equal(patches.size, 0); assert.equal(runtime.listeners.size, 0);
+  }
+});
+
+test("effect replay with genuine Decky patches releases owned handles across 100 fresh route mounts", t => {
+  t.mock.method(console, "debug", () => {});
+  nativeTest.realPatcher = true; nativeTest.replayEffects = true;
+  const { runtime, stop } = setup();
+  const handles = nativeTest.handles!;
+  const entryHandles = handles.size;
+  const entryPatches = patches.size;
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    assert.equal(entryHandles, 3);
+    for (let cycle = 0; cycle < 100; cycle++) {
+      const FreshHolder = () => h(NativeSettings);
+      const route = routePatch!({ children: h(FreshHolder) });
+      act(() => { runtime.update({ settings: true, mode: "az" }); root = TestRenderer.create(route.children); });
+      // The replay has already unpatched each private holder; the retained render still transforms.
+      assert.equal(patches.size, entryPatches);
+      assert.ok(handles.size <= entryHandles + 4, "only the current mount may own replayed cleanup handles");
+      assert.deepEqual(rows(root!), [1, 2, 9, 8]);
+      const mounted = instances(root!);
+      act(() => runtime.update({ settings: false })); assert.deepEqual(rows(root!), [2, 1, 9, 8]);
+      act(() => runtime.update({ settings: true })); assert.deepEqual(rows(root!), [1, 2, 9, 8]);
+      assert.deepEqual(instances(root!), mounted);
+      act(() => { root!.unmount(); root = undefined; });
+      assert.equal(patches.size, entryPatches);
+      assert.equal(handles.size, entryHandles, `replayed handles must be released after cycle ${cycle}`);
+      assert.equal(runtime.listeners.size, 1);
+    }
+    assert.equal(handles.size, entryHandles, "replayed cleanup handles must not outlive their mounts");
+    const route = routePatch!({ children: h(SettingsHolder) });
+    act(() => { root = TestRenderer.create(route.children); });
+    const mounted = instances(root!);
+    act(() => { stop(); root!.update(React.cloneElement(route.children, { tick: 1 })); });
+    assert.equal(handles.size, 0); assert.equal(patches.size, 0);
+    assert.deepEqual(rows(root!), [2, 1, 9, 8]); assert.deepEqual(instances(root!), mounted);
+  } finally {
+    act(() => { stop(); root?.unmount(); });
+    nativeTest.realPatcher = false; nativeTest.replayEffects = false;
+  }
+  assert.equal(handles.size, 0); assert.equal(patches.size, 0); assert.equal(runtime.listeners.size, 0);
+});
+
+test("fresh genuine Decky type chains stay callable and bounded across 100 Settings renders", t => {
+  t.mock.method(console, "debug", () => {});
+  const { runtime, stop } = setup();
+  const entryPatches = patches.size;
+  const FreshPatchedHolder = (props: any) => {
+    const holder = { type: NativeSettings };
+    const previous = sharedAfterPatch(holder, "type", (_args, tree: any) => React.cloneElement(tree, { previousPatchMarker: props.tick }));
+    const outer = sharedAfterPatch(holder, "type", (_args, tree: any) => React.cloneElement(tree, { outerPatchMarker: props.tick }));
+    React.useEffect(() => () => { outer.unpatch(); previous.unpatch(); }, [outer, previous]);
+    return { ...h(NativeSettings), type: holder.type };
+  };
+  const route = routePatch!({ children: h(FreshPatchedHolder) });
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    for (let tick = 0; tick < 100; tick++) {
+      const entry = React.cloneElement(route.children, { tick });
+      act(() => { if (root) root.update(entry); else root = TestRenderer.create(entry); });
+      assert.equal(patches.size, entryPatches + 4, `fresh callable chain ${tick} must not retain old holders`);
+      assert.ok(root!.root.findAll(node => node.props.previousPatchMarker === tick && node.props.outerPatchMarker === tick).length > 0);
+      const mounted = instances(root!);
+      act(() => runtime.update({ settings: true, mode: "az" })); assert.deepEqual(rows(root!), [1, 2, 9, 8]);
+      act(() => runtime.update({ settings: false })); assert.deepEqual(rows(root!), [2, 1, 9, 8]);
+      assert.deepEqual(instances(root!), mounted);
+      if (tick % 10 === 9) {
+        act(() => { root!.unmount(); root = undefined; });
+        assert.equal(patches.size, entryPatches);
+      }
+    }
+    assert.equal(runtime.faults.size, 0);
+  } finally { act(() => { stop(); root?.unmount(); }); }
+  assert.equal(patches.size, 0); assert.equal(runtime.listeners.size, 0);
+});
+
+test("cached Settings wrappers remount after stop without retaining new cleanup handles", () => {
+  const { runtime, stop } = setup();
+  const route = routePatch!({ children: h(SettingsHolder) });
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    act(() => { runtime.update({ settings: true, mode: "az" }); root = TestRenderer.create(route.children); });
+    assert.deepEqual(rows(root!), [1, 2, 9, 8]);
+    act(() => { root!.unmount(); root = undefined; stop(); });
+    assert.equal(patches.size, 0);
+    act(() => { root = TestRenderer.create(route.children); });
+    assert.deepEqual(rows(root!), [2, 1, 9, 8]); assert.equal(patches.size, 0);
+    const mounted = instances(root!);
+    act(() => root!.update(React.cloneElement(route.children, { tick: 1 })));
+    assert.deepEqual(instances(root!), mounted); assert.equal(patches.size, 0);
+  } finally { act(() => { stop(); root?.unmount(); }); }
+  assert.equal(runtime.listeners.size, 0); assert.equal(patches.size, 0);
 });
 
 test("Settings accepts a preceding shared renderer patch while preserving its output and native controls", t => {
@@ -523,7 +753,7 @@ test("missing exports and unknown route fail open without retries or fabricated 
   const runtime = new MockRuntime(); const stop = installNative(runtime as any);
   runtime.update({ qam: true, settings: true });
   assert.match(runtime.statuses.qam, /unavailable/); assert.match(runtime.statuses.settings, /unavailable/);
-  assert.equal(discoveries, 6); assert.equal(routePatch, undefined); stop();
+  assert.equal(discoveries, 4); assert.equal(routePatch, undefined); stop();
   const ready = setup(); const route = { children: "unknown" };
   assert.equal(routePatch!(route), route); assert.match(ready.runtime.statuses.settings, /unsupported/);
   ready.stop(); assert.equal(patches.size, 0);

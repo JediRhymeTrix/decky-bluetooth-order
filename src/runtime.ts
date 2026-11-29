@@ -49,7 +49,8 @@ export class Runtime {
   private stopped = false;
   private cacheScheduled = false;
   private statusScheduled = false;
-  private flushingLogs: Promise<void> = Promise.resolve();
+  private flushingLogs?: Promise<void>;
+  private logRequest?: Promise<void>;
   private operation: Promise<unknown> = Promise.resolve();
   statuses: Readonly<Record<Surface, string>> = { qam: "off", settings: "off" };
 
@@ -200,25 +201,51 @@ export class Runtime {
     this.pendingLogs = [...this.pendingLogs.slice(-31), entry];
     const output = level === "error" ? console.error : level === "warn" ? console.warn : console.info;
     output("[Bluetooth Order]", event, safe);
-    if (!this.logTimer) this.logTimer = setTimeout(() => void this.flushLogs(), 1000);
+    if (!this.logTimer && !this.flushingLogs && !this.logRequest) this.logTimer = setTimeout(() => void this.flushLogs(), 1000);
   }
 
   private async flushLogs(): Promise<void> {
-    if (this.logTimer) clearTimeout(this.logTimer);
-    this.logTimer = undefined;
-    const entries = this.pendingLogs.splice(0);
-    if (entries.length) {
-      this.flushingLogs = this.flushingLogs.then(async () => {
-        try { await backendResponse(this.backend.logDiagnostics(entries)); }
-        catch { console.warn("[Bluetooth Order] diagnostic batch could not be persisted"); }
-      });
-    }
-    await this.flushingLogs;
+    do {
+      if (this.logTimer) clearTimeout(this.logTimer);
+      this.logTimer = undefined;
+      if (!this.flushingLogs && !this.logRequest && this.pendingLogs.length) {
+        // Keep waiting entries in the capped buffer, not queued promise closures.
+        this.flushingLogs = Promise.resolve().then(async () => {
+          try {
+            while (this.pendingLogs.length && !this.logRequest) {
+              const entries = this.pendingLogs.splice(0);
+              try {
+                // The timeout cannot cancel an RPC; keep its guard until it really settles.
+                this.logRequest = this.backend.logDiagnostics(entries).finally(() => {
+                  this.logRequest = undefined;
+                  if (!this.flushingLogs && this.pendingLogs.length && !this.logTimer) {
+                    this.logTimer = setTimeout(() => void this.flushLogs(), 1000);
+                  }
+                });
+                await backendResponse(this.logRequest);
+              }
+              catch { console.warn("[Bluetooth Order] diagnostic batch could not be persisted"); }
+            }
+          } finally { this.flushingLogs = undefined; }
+        });
+      }
+      await this.flushingLogs;
+    } while (!this.logRequest && (this.pendingLogs.length || this.flushingLogs));
   }
 
   async exportDiagnostics(): Promise<string> {
-    await this.flushLogs();
-    return backendResponse(this.backend.exportDiagnostics());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Diagnostic export timed out")), 10000);
+    });
+    try {
+      do {
+        await Promise.race([this.flushLogs(), deadline]);
+        // Do not export a misleading partial result while persistence is blocked.
+        if (this.logRequest) throw new Error("Diagnostic persistence is still pending");
+      } while (this.pendingLogs.length || this.flushingLogs);
+      return await Promise.race([backendResponse(this.backend.exportDiagnostics()), deadline]);
+    } finally { clearTimeout(timer); }
   }
 
   dispose(): void {

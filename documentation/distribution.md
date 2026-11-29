@@ -78,7 +78,9 @@ should link the first release, summarize privacy/privileges and test evidence,
 disclose AI assistance, and explain known compatibility limits. Store audits and
 maintainer review determine acceptance. **An open PR is not a live listing.**
 
-After merge and store refresh, users can select Custom Store in Decky Settings:
+The registration was accepted via [PR #4](https://github.com/beallio/decky-plugins-extended/pull/4)
+and [commit `ced26f5`](https://github.com/beallio/decky-plugins-extended/commit/ced26f5d9a10ac5fe9f85ea94897e47f665b5dc2).
+Users can select Custom Store in Decky Settings:
 
 ```text
 https://decky-extended-plugins.beallio.com/plugins.json
@@ -87,3 +89,8 @@ https://decky-extended-plugins.beallio.com/plugins.json
 Subsequent releases are discovered by the store's scheduled automation; no new
 registration PR is needed while the canonical repository identity stays the same.
 Availability may lag publication and depends on audit/refresh success.
+
+The independent catalog does not change the
+[official Decky Store submission process](https://wiki.deckbrew.xyz/en/plugin-dev/submitting-plugins):
+the official database requires an initial submodule PR, then another PR to point
+the submodule at each update. This plugin is not listed in the official store.

@@ -1,5 +1,5 @@
 import { routerHook } from "@decky/api";
-import { afterPatch, findInReactTree, findModuleByExport, getReactRoot, QuickAccessTab } from "@decky/ui";
+import { afterPatch, findInReactTree, findModuleByExport, findModuleExport, findVar, getReactRoot, QuickAccessTab } from "@decky/ui";
 import { cloneElement, createContext, createElement, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import type { ComponentType, ReactElement } from "react";
 import type { Runtime, QueryClient } from "./runtime.js";
@@ -14,11 +14,24 @@ const clone: Clone = (node, props) => cloneElement(node as ReactElement, props) 
 const source = (value: unknown): string => typeof value === "function" ? String(value) : "";
 const withType = (node: NativeElement, type: NativeType): NativeElement => ({ ...clone(node, {}), type });
 
-/** The shared Decky cache is already initialized. Never load a native module here. */
-function cachedExport(predicate: (value: unknown) => boolean): unknown {
-  const module: unknown = findModuleByExport(predicate);
-  if (!module || typeof module !== "object") return;
-  return Object.values(module).find(predicate);
+/** Vite keeps native renderers in private scopes. Only read Decky's existing caches. */
+function cachedValue(predicate: (value: unknown) => boolean): unknown {
+  let exported: unknown;
+  try {
+    if (typeof findModuleExport === "function") exported = findModuleExport(predicate);
+    else {
+      const module: unknown = findModuleByExport(predicate);
+      if (module && typeof module === "object") {
+        for (const key of Object.keys(module)) {
+          try {
+            const value = (module as Record<string, unknown>)[key];
+            if (predicate(value)) { exported = value; break; }
+          } catch { /* Skip an inaccessible export. */ }
+        }
+      }
+    }
+  } catch { /* A broken export must not prevent scoped discovery. */ }
+  return exported ?? (typeof findVar === "function" ? findVar(predicate) : undefined);
 }
 
 function functionType(value: unknown): value is NativeType {
@@ -46,7 +59,7 @@ export function installNative(runtime: Runtime): () => void {
   const getSnapshot = () => active ? runtime.getSnapshot() : stoppedSnapshot!;
   const handles = new Set<() => void>();
   const wake = new Set<() => void>();
-  const wrappers = new Map<unknown, Map<string, NativeType>>();
+  const wrappers = new WeakMap<NativeType, Map<string, NativeType>>();
   const attached = new Set<Surface>();
   const failed = new Set<Surface>();
   const available = new Set<Surface>();
@@ -74,27 +87,57 @@ export function installNative(runtime: Runtime): () => void {
     return () => { wake.delete(listener); unsubscribe(); };
   };
 
+  function privateRenderer(Original: NativeType, surface: Surface, transform: Transform) {
+    try {
+      const holder = { render: Original };
+      const patch = afterPatch(holder, "render", (_args, tree) => guard(surface, tree, transform));
+      let released = false;
+      const unpatch = () => {
+        handles.delete(unpatch);
+        if (released) return;
+        released = true;
+        patch.unpatch();
+      };
+      // Keep the captured render identity even after unpatch to preserve mounted ancestry.
+      return { render: holder.render, unpatch };
+    } catch (error) {
+      fault(surface, error);
+      return { render: Original, unpatch: undefined };
+    }
+  }
+
   // Owned holders, not export namespaces, are patched. React calls their render functions.
   const wrap = (node: NativeElement, surface: Surface, stage: string, transform: Transform): NativeElement => {
     if (!functionType(node.type)) return node;
     let stages = wrappers.get(node.type);
-    if (!stages) wrappers.set(node.type, stages = new Map());
+    if (!stages) {
+      if (!active) return node;
+      wrappers.set(node.type, stages = new Map());
+    }
     let Wrapped = stages.get(stage);
     if (!Wrapped) {
       if (!active) return node;
-      const holder = { render: node.type };
-      const patch = afterPatch(holder, "render", (_args, tree) => guard(surface, tree, transform));
-      handles.add(() => patch.unpatch());
-      const Render = holder.render;
-      if (stage === "qam-tabs") {
-        Wrapped = props => {
-          const session = useRef({ open: false, generation: 0 });
+      const Original = node.type;
+      Wrapped = props => {
+        const session = useRef({ open: false, generation: 0 });
+        const mount = useRef<ReturnType<typeof privateRenderer>>();
+        mount.current ??= privateRenderer(Original, surface, transform);
+        useEffect(() => {
+          const unpatch = mount.current!.unpatch;
+          if (!unpatch) return;
+          if (active) handles.add(unpatch);
+          else unpatch();
+          return unpatch;
+        }, []);
+        const rendered = createElement(mount.current.render, props);
+        if (stage === "qam-tabs") {
           const open = props.active === true;
           if (session.current.open !== open) session.current.generation++;
           session.current.open = open;
-          return createElement(QamSession.Provider, { value: session.current }, createElement(Render, props));
-        };
-      } else Wrapped = props => createElement(Render, props);
+          return createElement(QamSession.Provider, { value: session.current }, rendered);
+        }
+        return rendered;
+      };
       stages.set(stage, Wrapped);
     }
     return withType(node, Wrapped);
@@ -109,7 +152,10 @@ export function installNative(runtime: Runtime): () => void {
   const rowsWrapper = (node: NativeElement, surface: Surface): NativeElement => {
     if (!functionType(node.type)) return node;
     let stages = wrappers.get(node.type);
-    if (!stages) wrappers.set(node.type, stages = new Map());
+    if (!stages) {
+      if (!active) return node;
+      wrappers.set(node.type, stages = new Map());
+    }
     let Wrapped = stages.get(`${surface}-rows`);
     if (!Wrapped) {
       if (!active) return node;
@@ -120,10 +166,9 @@ export function installNative(runtime: Runtime): () => void {
         const host = useRef<HTMLDivElement>(null);
         const state = useRef({ frozen: false, order: [] as string[], generation: session?.generation ?? 0, pairedHost: null as HTMLDivElement | null });
         const pairedRef = useRef((host: HTMLDivElement | null) => { state.current.pairedHost = host; });
-        const mount = useRef<{ render: NativeType; unpatch: () => void }>();
+        const mount = useRef<ReturnType<typeof privateRenderer>>();
         if (!mount.current) {
-          const holder = { render: Original };
-          const patch = afterPatch(holder, "render", (_args, value) => {
+          mount.current = privateRenderer(Original, surface, value => {
             if (surface === "qam" && session && state.current.generation !== session.generation) {
               state.current.frozen = false;
               state.current.generation = session.generation;
@@ -170,14 +215,13 @@ export function installNative(runtime: Runtime): () => void {
               return renderPaired(group, group.rows, surface, pairedRef.current);
             }
           });
-          const unpatch = () => patch.unpatch();
-          mount.current = { render: holder.render, unpatch };
         }
         useEffect(() => {
           const unpatch = mount.current!.unpatch;
-          handles.add(unpatch);
-          // The holder is private to this mount; dropping the handle lets it be collected.
-          return () => { handles.delete(unpatch); };
+          if (!unpatch) return;
+          if (active) handles.add(unpatch);
+          else unpatch();
+          return unpatch;
         }, []);
         useEffect(() => {
           const outer = host.current;
@@ -282,22 +326,27 @@ export function installNative(runtime: Runtime): () => void {
   };
 
   try {
-    const client = cachedExport(value => !!value && typeof value === "object" &&
+    const client = cachedValue(value => !!value && typeof value === "object" &&
       typeof (value as QueryClient).getQueryData === "function" &&
       typeof (value as QueryClient).getQueryCache === "function" &&
       typeof (value as { invalidateQueries?: unknown }).invalidateQueries === "function");
     if (client) runtime.setQueryClient(client as QueryClient);
-    bluetoothGroup = cachedExport(value => source(value).includes("#QuickAccess_Tab_Bluetooth_AddDevice"));
-    settingsType = cachedExport(value => source(value).includes("#Settings_Title") &&
-      source(value).includes('"Settings"') && source(value).includes("pages:"));
-    settingsRowType = cachedExport(value => source(value).includes("#Settings_Bluetooth_XboxIssue_Title") && source(value).includes("nDeviceId"));
+    bluetoothGroup = cachedValue(value => source(value).includes("#QuickAccess_Tab_Bluetooth_AddDevice"));
+    settingsType = cachedValue(value => {
+      const text = source(value);
+      return text.includes("#Settings_Title") && /(["'`])Settings\1/.test(text) && text.includes("pages:");
+    });
+    settingsRowType = cachedValue(value => source(value).includes("#Settings_Bluetooth_XboxIssue_Title") && source(value).includes("nDeviceId"));
   } catch { runtime.log("warn", "native-adapters-unavailable"); }
 
   for (const signature of ["QuickAccessMenuBrowserView", "QuickAccessMenuEmbedded"]) {
+    if (!bluetoothGroup) break;
     try {
-      const memo = cachedExport(value => !!value && typeof value === "object" &&
+      const memo = cachedValue(value => !!value && typeof value === "object" &&
+        (value as { $$typeof?: unknown }).$$typeof === Symbol.for("react.memo") &&
+        Object.getOwnPropertyDescriptor(value, "type")?.writable === true &&
         source((value as { type?: unknown }).type).includes(signature)) as { type?: NativeType } | undefined;
-      if (!bluetoothGroup || !memo?.type) { runtime.status("qam", "adapter unavailable; native order"); continue; }
+      if (!memo?.type) continue;
       const original = memo.type;
       const rootElement = typeof document !== "undefined" ? document.getElementById("root") : null;
       const root = rootElement && getReactRoot(rootElement);
@@ -314,9 +363,10 @@ export function installNative(runtime: Runtime): () => void {
         mountedEntries.add(signature);
         runtime.log("info", "qam-renderer-attached", { count: attachment.count });
       }
-      runtime.status("qam", mountedEntries.size ? "ready; reopen Quick Access" : "pending native mount; hardware gate");
-    } catch (error) { fault("qam", error); }
+    } catch { runtime.log("warn", "qam-entry-unavailable", { entry: signature }); }
   }
+  runtime.status("qam", !available.has("qam") ? "adapter unavailable; native order" :
+    mountedEntries.size ? "ready; reopen Quick Access" : "pending native mount; hardware gate");
   try {
     if (settingsType && settingsRowType) {
       const patch = routerHook.addPatch("/settings", route => {

@@ -4,6 +4,37 @@ Versions follow Semantic Versioning. Release tags are `v` followed by the exact
 `package.json` version. Released tags and assets are not replaced; fixes receive
 a new version.
 
+## [0.1.1] - 2026-11-29
+
+### Steam client compatibility
+
+- Restore native Quick Access and Bluetooth Settings discovery on Steam's
+  Vite/ES-module client with Decky Loader 4. The plugin uses Decky's shared
+  scope finder if a native renderer is no longer exported. The existing lookup
+  remains available on webpack clients.
+- Recognize the Settings renderer's new string quoting and verify Quick Access
+  memo holders before patching. No changes to pairing data or connection history.
+
+### Defensive retention hardening
+
+- Weak renderer-identity caching and mount-scoped private patch ownership prevent
+  retaining obsolete Settings route callables across repeated navigation.
+- Diagnostic persistence uses a bounded drain instead of an accumulating chain
+  of queued batches when the backend is slow. A timed-out diagnostic RPC stays
+  guarded until it really settles, so backend failure cannot flood new requests.
+- Diagnostic export refuses a partial report while persistence is blocked and
+  rechecks buffered logs when completion races an export continuation. A total
+  deadline keeps the panel responsive if new log entries keep arriving.
+- Regression coverage includes repeated fresh renderer chains, cleanup replay,
+  stopped-wrapper remounts, bounded log buffering, and failure recovery.
+
+These changes are separate from the measured Steam webhelper incident on
+2026-10-12. Profiling and isolation identified Deck Shelves' home observer work
+as the immediate CPU cause and a failed CapyDeploy poller as another leak.
+Bluetooth Order remained enabled while CPU/RSS fell. This source hardening is
+not a claim that the installed 0.1.0 build caused that incident or that future
+Steam/plugin combinations cannot expose different problems.
+
 ## [0.1.0] - 2026-10-11
 
 Initial public release of **Bluetooth Order**.

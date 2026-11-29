@@ -4,8 +4,10 @@ A Decky plugin for configurable ordering of **Steam's native Bluetooth device ro
 
 ## Install and update
 
-Requires Decky Loader in Steam Deck game mode. Tested with **Decky Loader 3.2.10**;
-Steam updates can change the native UI this plugin attaches to.
+Requires Decky Loader in Steam Deck game mode. For Steam's Vite/ES-module client,
+use **Bluetooth Order 0.1.1+** with a Vite-compatible Decky Loader (starting with
+**4.0.0-pre1**). The plugin retains the webpack-client lookup for compatible
+Decky Loader 3.x builds. Steam updates can change either native menu.
 
 In Decky Settings, open the developer installation controls and use **Install from
 URL** with this latest-stable link:
@@ -20,11 +22,11 @@ ZIP with `sha256sum --check SHA256SUMS`. GitHub's automatic source archives are 
 installable plugin packages. Update by installing a newer complete release ZIP;
 settings and connection history are retained.
 
-Bluetooth Order is being submitted to
+Bluetooth Order is listed in
 [Decky Plugins Extended](https://github.com/beallio/decky-plugins-extended), an
-independent third-party store. Submission is not approval or immediate catalog
-availability. See [distribution and release management](documentation/distribution.md).
-This is not an official Decky Store listing.
+independent third-party store. Updates are picked up after its audit and refresh,
+not immediately when released. This is not an official Decky Store listing.
+See [distribution and release management](documentation/distribution.md).
 
 ## First use and compatibility
 
@@ -33,8 +35,8 @@ plugin list, select a sort mode, enable QAM or Settings separately, and reopen t
 corresponding native Bluetooth menu. The panel contains controls, not its own
 Bluetooth list.
 
-The developer ran automated checks and the user confirmed QAM and Settings working
-on the tested Deck. That is not a claim of exhaustive hardware certification:
+The user confirmed both menus on the tested Deck with Decky 3.2.10. See the
+verification record for the newer Vite build. This is not exhaustive certification:
 normal boot, suspend/resume, other Steam builds, and every plugin combination are
 not fully verified. See the [verification record](documentation/testing.md) and
 [changelog](CHANGELOG.md).

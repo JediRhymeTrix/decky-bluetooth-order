@@ -27,6 +27,63 @@ Local tools were Node 25.9.0/Python 3.14; the CI matrix for Node 20/22 and Pytho
 available in the repository's Actions tab. Local checks alone do not establish
 hardware certification or a completed hosted workflow.
 
+## Steam webhelper investigation and defensive retention coverage
+
+On 2026-10-12, Chromium process inspection identified the hot renderer despite
+its inherited `--type=zygote` command line. An eight-second CPU measurement was
+107.1% of one core with about 3.0 GiB RSS. A short JavaScript profile attributed
+46.2% sampled self time to Deck Shelves 3.3.4's mount-repositioning routine.
+Bluetooth Order did not appear in the sampled hot paths; its passive backend
+measured 0% CPU and its runtime had a stable snapshot, zero log backlog, and no
+growing mounted subscription count during the measured window.
+
+Disabling Deck Shelves through Decky's supported API, with Bluetooth Order still
+enabled, dropped sustained renderer CPU to roughly 3–7% and RSS to about 1.2 GiB.
+A second profile was 77.2% idle. A separate failed CapyDeploy backend left an
+orphaned frontend poller and 14,671 unresolved calls; scoped cleanup and disable
+stopped that growth without a Steam/root restart. These observations support
+the incident attribution, not blanket proof that Bluetooth Order has no possible
+retention bug or zero cost under all conditions.
+
+An isolated review separately reproduced transient renderer retention in strong
+cache/installation-owned handles and uncapped diagnostic-batch promise chains
+under a stalled backend. The Unreleased source hardening uses weak callable keys,
+mount-scoped cleanup and bounded diagnostic ownership. Regressions keep current
+upstream patch output, row state, and exact QAM attachment cleanup intact. This
+investigation did not replace the installed Bluetooth Order bundle or publish
+these changes; validation and future release acceptance are separate steps.
+
+Initial retention-hardening validation: 69 frontend/native tests, 41 backend tests,
+41 packaging/release-metadata tests, and 11 offline release-shell tests pass
+(162 total), plus typecheck, Rollup build, vendored-input and ZIP/checksum checks.
+Python 3.11 backend/packaging/automation suites also pass. The new cases reproduce
+100-cycle fresh callable ownership and effect-replay retention, and verify one
+raw diagnostic request plus at most 32 buffered logs during a 120-second simulated
+backend stall, late completion/rejection, disposal and export-boundary recovery.
+That candidate was not installed or published at the time; the hardening ships
+with 0.1.1.
+
+## Steam Vite/ES-module compatibility — 0.1.1
+
+- On Steam Deck Client Beta build `11272995` with Decky `4.0.0-pre1`, the old
+  export lookup missed the native renderers. A bounded read of the shared Decky
+  scope cache found both QAM memo holders, the Bluetooth group, the Settings
+  entry and device row, and verified the mounted browser entry and alternate.
+- Typecheck, 73 frontend tests, 41 backend tests, 41 packaging/metadata tests,
+  and 11 release-shell tests passed (166 total), plus Rollup build, vendored-input
+  and release ZIP/checksum verification. The Python suites also passed on 3.11.
+- Installed the verified local ZIP through Decky's normal installer and checked
+  the installed frontend against the archive. Enabled the overrides separately:
+  the live paired rows sorted A–Z in Quick Access and Z–A in Settings. Each
+  adapter reported active only for the enabled menu. The observer was observing.
+- Disabled both overrides, unloaded and reloaded the frontend through Decky, and
+  verified the mounted browser renderer references matched the current shared
+  memo after unload. Restored the original plugin settings and verified the
+  connection history was unchanged.
+- No Steam/Decky service restart, pairing/discovery action, physical-controller
+  navigation, in-game Embedded QAM, or boot/suspend/resume was tested. Webpack
+  discovery remains covered by fixtures, not a second live client on this Deck.
+
 ## Read-only pre-install observations
 
 Hosted Python 3.11 exposed an immediate-shutdown cancellation race absent from
